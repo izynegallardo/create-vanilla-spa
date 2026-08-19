@@ -1,26 +1,143 @@
 #!/usr/bin/env node
 import { downloadTemplate } from 'giget'
-import { readFileSync, writeFileSync } from 'fs'
-import { resolve, basename, posix } from 'path'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, cpSync, rmSync, readdirSync } from 'fs'
+import { resolve, basename, posix, relative } from 'path'
 import { execSync } from 'child_process'
+import { createInterface } from 'node:readline/promises'
+import { tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
 
 const targetDir = process.argv[2] || '.'
 
 async function main() {
     const label = targetDir === '.' ? 'current directory' : `./${targetDir}`
+    const absoluteTargetDir = resolve(targetDir)
+
     console.log(`Creating frontend in ${label} ...`)
 
-    await downloadTemplate('github:izynegallardo/vanilla-spa', {
-        dir: targetDir,
-        force: true,
-    })
+    const tempDir = resolve(tmpdir(), `create-vanilla-spa-${randomUUID()}`)
 
-    updatePackageJson()
+    try {
+        await downloadTemplate('github:izynegallardo/vanilla-spa', {
+            dir: tempDir,
+            force: true,
+        })
 
-    console.log('Done. Next steps:')
+        const applied = await applyTemplate(tempDir, absoluteTargetDir)
+        if (!applied) return
+    } finally {
+        if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true })
+    }
+
+    updatePackageJson(absoluteTargetDir)
+
+    const proceed = await promptYesNo('\nInstall dependencies and start the dev server now? (Y/n) ')
+
+    console.log('\nDone. Next steps:')
     console.log(`  cd ${targetDir}`)
     console.log('  npm install')
     console.log('  npm run dev')
+
+    if (!proceed) return
+
+    console.log('\nSetting things up...\n')
+
+    process.chdir(absoluteTargetDir)
+
+    run('npm install')
+
+    console.log('\nStarting dev server (Ctrl+C to stop)...\n')
+    runDev('npm run dev')
+}
+
+// Copies the downloaded template from tempDir into absoluteTargetDir. If any
+// template file would overwrite something already there, lists the
+// collisions and asks for confirmation (defaulting to No) before touching
+// anything. Returns false if the copy was cancelled.
+async function applyTemplate(tempDir, absoluteTargetDir) {
+    mkdirSync(absoluteTargetDir, { recursive: true })
+
+    const templateFiles = walkFiles(tempDir)
+    const existingFiles = new Set(walkFiles(absoluteTargetDir))
+    const collisions = templateFiles.filter((file) => existingFiles.has(file))
+
+    if (collisions.length > 0) {
+        console.log('\nThe following existing files would be overwritten:')
+        for (const file of collisions) console.log(`  ${file}`)
+
+        const overwrite = await promptYesNo('\nOverwrite these files? (y/N) ', false)
+        if (!overwrite) {
+            console.log('\nCancelled. No files were changed.')
+            return false
+        }
+    }
+
+    cpSync(tempDir, absoluteTargetDir, { recursive: true, force: true })
+    return true
+}
+
+// Recursively lists files under dir as paths relative to dir, skipping .git
+// and node_modules since neither should ever be part of a collision check.
+function walkFiles(dir) {
+    if (!existsSync(dir)) return []
+
+    const results = []
+    const stack = [dir]
+
+    while (stack.length) {
+        const current = stack.pop()
+        for (const entry of readdirSync(current, { withFileTypes: true })) {
+            if (entry.name === '.git' || entry.name === 'node_modules') continue
+
+            const full = resolve(current, entry.name)
+            if (entry.isDirectory()) {
+                stack.push(full)
+            } else {
+                results.push(toPosix(relative(dir, full)))
+            }
+        }
+    }
+
+    return results
+}
+
+function run(command) {
+    execSync(command, { stdio: 'inherit' })
+}
+
+// Runs a long-lived dev server; a Ctrl+C exits via signal, which throws in
+// execSync even though nothing actually went wrong, so that case is reported
+// as a normal stop rather than a failure. Any other non-zero exit is a real
+// error and gets reported as one.
+function runDev(command) {
+    try {
+        execSync(command, { stdio: 'inherit' })
+    } catch (err) {
+        if (err.signal) {
+            console.log('\nDev server stopped.')
+        } else {
+            console.error('\nDev server exited with an error.')
+        }
+    }
+}
+
+async function promptYesNo(question, defaultYes = true) {
+    if (!process.stdin.isTTY) return false
+
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+
+    try {
+        const answer = (await rl.question(question)).trim().toLowerCase()
+        if (answer === '') return defaultYes
+        return answer === 'y' || answer === 'yes'
+    } catch {
+        // Ctrl+C at the prompt rejects the pending question() instead of just
+        // returning empty input. Treat that the same as declining.
+        console.log('\n\nCancelled.')
+        return false
+    } finally {
+        rl.close()
+    }
 }
 
 function toPosix(p) {
@@ -68,8 +185,7 @@ function getGitInfo(absoluteDir) {
     }
 }
 
-function updatePackageJson() {
-    const absoluteTargetDir = resolve(targetDir)
+function updatePackageJson(absoluteTargetDir) {
     const pkgPath = resolve(absoluteTargetDir, 'package.json')
     const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
 
